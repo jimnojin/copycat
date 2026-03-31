@@ -1,0 +1,1 @@
+A vibe-coded CLI to sync directories between local/ssh (any combination). Built according to my personal needs. 
