@@ -72,6 +72,19 @@ pub struct PlanSummary {
     pub overwrite_files: usize,
     pub delete_files: usize,
     pub delete_dirs: usize,
+    pub identical_files: usize,
+}
+
+#[derive(Default)]
+pub struct SyncPlan {
+    pub operations: Vec<SyncOperation>,
+    pub identical_files: usize,
+}
+
+impl SyncPlan {
+    pub fn is_empty(&self) -> bool {
+        self.operations.is_empty()
+    }
 }
 
 pub async fn build_sync_plan(
@@ -80,7 +93,7 @@ pub async fn build_sync_plan(
     source_manifest: &Manifest,
     destination_manifest: &Manifest,
     progress: Option<Arc<PhaseProgress>>,
-) -> Result<Vec<SyncOperation>> {
+) -> Result<SyncPlan> {
     let all_paths: Vec<PathBuf> = source_manifest
         .keys()
         .chain(destination_manifest.keys())
@@ -191,11 +204,15 @@ pub async fn build_sync_plan(
         }
     }
 
+    let mut identical_files = 0;
+
     while let Some(result) = comparisons.join_next().await {
         let (path_index, path, differs) = result.context("Diff worker task failed")?;
 
         if differs? {
             operations.push((path_index, 0, SyncOperation::OverwriteFile { path }));
+        } else {
+            identical_files += 1;
         }
 
         if let Some(progress) = progress.as_ref() {
@@ -206,16 +223,21 @@ pub async fn build_sync_plan(
     operations
         .sort_unstable_by_key(|(path_index, operation_index, _)| (*path_index, *operation_index));
 
-    Ok(operations
-        .into_iter()
-        .map(|(_, _, operation)| operation)
-        .collect())
+    Ok(SyncPlan {
+        operations: operations
+            .into_iter()
+            .map(|(_, _, operation)| operation)
+            .collect(),
+        identical_files,
+    })
 }
 
-pub fn summarize_operations(operations: &[SyncOperation]) -> PlanSummary {
+pub fn summarize_plan(plan: &SyncPlan) -> PlanSummary {
     let mut summary = PlanSummary::default();
 
-    for operation in operations {
+    summary.identical_files = plan.identical_files;
+
+    for operation in &plan.operations {
         match operation {
             SyncOperation::CreateDir { .. } => summary.create_dirs += 1,
             SyncOperation::CreateFile { .. } => summary.create_files += 1,
@@ -228,18 +250,19 @@ pub fn summarize_operations(operations: &[SyncOperation]) -> PlanSummary {
     summary
 }
 
-pub fn render_plan(operations: &[SyncOperation]) -> String {
-    let summary = summarize_operations(operations);
+pub fn render_plan(plan: &SyncPlan) -> String {
+    let summary = summarize_plan(plan);
     let mut lines = vec![format!(
-        "Planned changes: {} directories to create, {} files to create, {} files to overwrite, {} files to delete, {} directories to delete",
+        "Planned changes: {} directories to create, {} files to create, {} files to overwrite, {} files to delete, {} directories to delete, {} identical files to skip",
         summary.create_dirs,
         summary.create_files,
         summary.overwrite_files,
         summary.delete_files,
-        summary.delete_dirs
+        summary.delete_dirs,
+        summary.identical_files
     )];
 
-    for operation in operations {
+    for operation in &plan.operations {
         lines.push(format!(
             "{} {}",
             operation.action_label(),

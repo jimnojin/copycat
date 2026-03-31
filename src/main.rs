@@ -61,7 +61,10 @@ async fn run() -> Result<()> {
     };
 
     if plan.is_empty() {
-        println!("Source and destination already match.");
+        println!(
+            "No changes needed. {} files are already identical and will be skipped.",
+            plan.identical_files
+        );
         return Ok(());
     }
 
@@ -72,7 +75,12 @@ async fn run() -> Result<()> {
         return Ok(());
     }
 
-    execute_plan(&plan, source_backend.clone(), destination_backend.clone()).await?;
+    execute_plan(
+        &plan.operations,
+        source_backend.clone(),
+        destination_backend.clone(),
+    )
+    .await?;
     println!("Sync completed successfully.");
 
     Ok(())

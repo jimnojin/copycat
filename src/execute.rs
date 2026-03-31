@@ -8,7 +8,10 @@ use dialoguer::Confirm;
 use tokio::{sync::Semaphore, task::JoinSet};
 
 use crate::{
-    backend::SyncBackend, diff::SyncOperation, parallelism::worker_count, progress::PhaseProgress,
+    backend::SyncBackend,
+    diff::SyncOperation,
+    parallelism::worker_count,
+    progress::{SyncProgress, SyncStepProgress},
 };
 
 pub fn confirm_plan(skip_confirmation: bool) -> Result<bool> {
@@ -31,64 +34,54 @@ pub async fn execute_plan(
     destination_backend.as_ref().ensure_root_dir().await?;
 
     let steps = build_execution_steps(operations);
-    let progress = Arc::new(PhaseProgress::new(steps.len()));
+    let progress = Arc::new(SyncProgress::new());
 
-    let result = async {
-        execute_steps_sequential(
-            steps
-                .iter()
-                .filter(|step| matches!(step, ExecutionStep::CreateDir(..))),
-            source_backend.as_ref(),
-            destination_backend.as_ref(),
-            progress.as_ref(),
-        )
-        .await?;
+    execute_steps_sequential(
+        steps
+            .iter()
+            .filter(|step| matches!(step, ExecutionStep::CreateDir(..))),
+        source_backend.as_ref(),
+        destination_backend.as_ref(),
+        progress.as_ref(),
+    )
+    .await?;
 
-        execute_steps_parallel(
-            steps
-                .iter()
-                .filter(|step| {
-                    matches!(
-                        step,
-                        ExecutionStep::CreateFile(..) | ExecutionStep::OverwriteFile(..)
-                    )
-                })
-                .cloned()
-                .collect(),
-            source_backend.clone(),
-            destination_backend.clone(),
-            progress.clone(),
-        )
-        .await?;
+    execute_steps_parallel(
+        steps
+            .iter()
+            .filter(|step| {
+                matches!(
+                    step,
+                    ExecutionStep::CreateFile(..) | ExecutionStep::OverwriteFile(..)
+                )
+            })
+            .cloned()
+            .collect(),
+        source_backend.clone(),
+        destination_backend.clone(),
+        progress.clone(),
+    )
+    .await?;
 
-        execute_steps_sequential(
-            steps
-                .iter()
-                .filter(|step| matches!(step, ExecutionStep::DeleteFile(..))),
-            source_backend.as_ref(),
-            destination_backend.as_ref(),
-            progress.as_ref(),
-        )
-        .await?;
+    execute_steps_sequential(
+        steps
+            .iter()
+            .filter(|step| matches!(step, ExecutionStep::DeleteFile(..))),
+        source_backend.as_ref(),
+        destination_backend.as_ref(),
+        progress.as_ref(),
+    )
+    .await?;
 
-        execute_steps_sequential(
-            steps
-                .iter()
-                .filter(|step| matches!(step, ExecutionStep::DeleteDir(..))),
-            source_backend.as_ref(),
-            destination_backend.as_ref(),
-            progress.as_ref(),
-        )
-        .await
-    }
-    .await;
-
-    if let Err(error) = result {
-        progress.clear();
-        return Err(error);
-    }
-
-    progress.finish();
+    execute_steps_sequential(
+        steps
+            .iter()
+            .filter(|step| matches!(step, ExecutionStep::DeleteDir(..))),
+        source_backend.as_ref(),
+        destination_backend.as_ref(),
+        progress.as_ref(),
+    )
+    .await?;
 
     Ok(())
 }
@@ -123,16 +116,29 @@ impl ExecutionStep {
         }
     }
 
+    fn progress_units(&self) -> u64 {
+        match self {
+            Self::CreateFile(..) | Self::OverwriteFile(..) => 2,
+            _ => 1,
+        }
+    }
+
     async fn execute(
         &self,
         source_backend: &dyn SyncBackend,
         destination_backend: &dyn SyncBackend,
+        progress: &SyncStepProgress,
     ) -> Result<()> {
         match self {
             Self::CreateDir(path) => destination_backend.create_dir_all(path).await,
             Self::CreateFile(path) | Self::OverwriteFile(path) => {
+                progress.set_stage("reading");
                 let contents = source_backend.read_file(path).await?;
-                destination_backend.write_file(path, contents).await
+                progress.advance();
+                progress.set_stage("writing");
+                destination_backend.write_file(path, contents).await?;
+                progress.advance();
+                Ok(())
             }
             Self::DeleteFile(path) => destination_backend.remove_file(path).await,
             Self::DeleteDir(path) => destination_backend.remove_dir_all(path).await,
@@ -144,15 +150,24 @@ async fn execute_steps_sequential<'a, I>(
     steps: I,
     source_backend: &dyn SyncBackend,
     destination_backend: &dyn SyncBackend,
-    progress: &PhaseProgress,
+    progress: &SyncProgress,
 ) -> Result<()>
 where
     I: IntoIterator<Item = &'a ExecutionStep>,
 {
     for step in steps {
-        progress.set_current(step.action_label(), step.path());
-        step.execute(source_backend, destination_backend).await?;
-        progress.advance();
+        let step_progress =
+            progress.start_step(step.action_label(), step.path(), step.progress_units());
+        match step
+            .execute(source_backend, destination_backend, &step_progress)
+            .await
+        {
+            Ok(()) => step_progress.finish(),
+            Err(error) => {
+                step_progress.fail();
+                return Err(error);
+            }
+        }
     }
 
     Ok(())
@@ -162,7 +177,7 @@ async fn execute_steps_parallel(
     steps: Vec<ExecutionStep>,
     source_backend: Arc<dyn SyncBackend>,
     destination_backend: Arc<dyn SyncBackend>,
-    progress: Arc<PhaseProgress>,
+    progress: Arc<SyncProgress>,
 ) -> Result<()> {
     let semaphore = Arc::new(Semaphore::new(worker_count()));
     let mut workers = JoinSet::new();
@@ -176,21 +191,31 @@ async fn execute_steps_parallel(
         let source_backend = source_backend.clone();
         let destination_backend = destination_backend.clone();
         let progress = progress.clone();
+        let step_progress =
+            progress.start_step(step.action_label(), step.path(), step.progress_units());
 
         workers.spawn(async move {
             let _permit = permit;
-            progress.set_current(step.action_label(), step.path());
             let result = step
-                .execute(source_backend.as_ref(), destination_backend.as_ref())
+                .execute(
+                    source_backend.as_ref(),
+                    destination_backend.as_ref(),
+                    &step_progress,
+                )
                 .await;
-            (step, result)
+
+            if result.is_ok() {
+                step_progress.finish();
+            } else {
+                step_progress.fail();
+            }
+
+            result
         });
     }
 
     while let Some(result) = workers.join_next().await {
-        let (_step, outcome) = result.context("Copy worker task failed")?;
-        outcome?;
-        progress.advance();
+        result.context("Copy worker task failed")??;
     }
 
     Ok(())

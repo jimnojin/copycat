@@ -2,14 +2,16 @@ use std::{
     env,
     io::{IsTerminal, stderr},
     path::Path,
+    time::Duration,
 };
 
-use indicatif::{ProgressBar, ProgressDrawTarget, ProgressStyle};
+use indicatif::{MultiProgress, ProgressBar, ProgressDrawTarget, ProgressStyle};
 
 const DEFAULT_MESSAGE_WIDTH: usize = 48;
 const MIN_MESSAGE_WIDTH: usize = 24;
 const MAX_MESSAGE_WIDTH: usize = 96;
 const BAR_RESERVED_WIDTH: usize = 24;
+const SYNC_BAR_RESERVED_WIDTH: usize = 36;
 const ACTION_WIDTH: usize = 9;
 
 pub struct PhaseProgress {
@@ -63,11 +65,103 @@ impl PhaseProgress {
     }
 }
 
+pub struct SyncProgress {
+    bars: MultiProgress,
+    message_width: usize,
+}
+
+impl SyncProgress {
+    pub fn new() -> Self {
+        let bars = MultiProgress::new();
+
+        if !stderr().is_terminal() {
+            bars.set_draw_target(ProgressDrawTarget::hidden());
+        }
+
+        Self {
+            bars,
+            message_width: detect_sync_message_width(),
+        }
+    }
+
+    pub fn start_step(&self, action: &str, path: &Path, units: u64) -> SyncStepProgress {
+        let path_text = path.display().to_string();
+        let bar = self.bars.add(ProgressBar::new(units));
+        bar.set_style(sync_progress_style());
+        bar.set_message(format_sync_message(
+            action,
+            &path_text,
+            None,
+            self.message_width,
+        ));
+        bar.enable_steady_tick(Duration::from_millis(120));
+
+        SyncStepProgress {
+            action: action.to_owned(),
+            path_text,
+            message_width: self.message_width,
+            bar,
+        }
+    }
+}
+
+pub struct SyncStepProgress {
+    action: String,
+    path_text: String,
+    message_width: usize,
+    bar: ProgressBar,
+}
+
+impl SyncStepProgress {
+    pub fn set_stage(&self, stage: &str) {
+        self.bar.set_message(format_sync_message(
+            &self.action,
+            &self.path_text,
+            Some(stage),
+            self.message_width,
+        ));
+    }
+
+    pub fn advance(&self) {
+        self.bar.inc(1);
+    }
+
+    pub fn finish(&self) {
+        self.bar.set_message(format_sync_message(
+            &self.action,
+            &self.path_text,
+            None,
+            self.message_width,
+        ));
+        self.bar.finish();
+    }
+
+    pub fn fail(&self) {
+        self.bar.set_style(sync_failed_style());
+        self.bar.set_message(format_sync_message(
+            &self.action,
+            &self.path_text,
+            Some("failed"),
+            self.message_width,
+        ));
+        self.bar.abandon();
+    }
+}
+
 fn detect_message_width() -> usize {
     env::var("COLUMNS")
         .ok()
         .and_then(|value| value.parse::<usize>().ok())
         .map(|width| width.saturating_sub(BAR_RESERVED_WIDTH))
+        .map(|width| width.clamp(MIN_MESSAGE_WIDTH, MAX_MESSAGE_WIDTH))
+        .unwrap_or(DEFAULT_MESSAGE_WIDTH)
+}
+
+fn detect_sync_message_width() -> usize {
+    env::var("COLUMNS")
+        .ok()
+        .and_then(|value| value.parse::<usize>().ok())
+        .map(|width| width.saturating_sub(SYNC_BAR_RESERVED_WIDTH))
         .map(|width| width.clamp(MIN_MESSAGE_WIDTH, MAX_MESSAGE_WIDTH))
         .unwrap_or(DEFAULT_MESSAGE_WIDTH)
 }
@@ -78,6 +172,35 @@ fn format_message(action: &str, text: &str, message_width: usize) -> String {
     let path_text = truncate_path(text, path_width);
 
     format!("{prefix}{path_text:<path_width$}")
+}
+
+fn format_sync_message(
+    action: &str,
+    text: &str,
+    stage: Option<&str>,
+    message_width: usize,
+) -> String {
+    let prefix = format!("[{action:<ACTION_WIDTH$}] ");
+    let suffix = stage.map(|stage| format!(" ({stage})")).unwrap_or_default();
+    let path_width = message_width
+        .saturating_sub(prefix.chars().count())
+        .saturating_sub(suffix.chars().count());
+    let path_text = truncate_path(text, path_width);
+
+    format!("{prefix}{path_text:<path_width$}{suffix}")
+}
+
+fn sync_progress_style() -> ProgressStyle {
+    ProgressStyle::with_template("{spinner:.green} {msg} [{wide_bar:.cyan/blue}] {pos:>2}/{len:>2}")
+        .expect("valid sync progress template")
+        .tick_strings(&[".. ", ".o ", "oo ", " o.", " ..", "  ."])
+        .progress_chars("=>-")
+}
+
+fn sync_failed_style() -> ProgressStyle {
+    ProgressStyle::with_template("{msg} [{wide_bar:.red/white}] {pos:>2}/{len:>2}")
+        .expect("valid failed sync progress template")
+        .progress_chars("=>-")
 }
 
 fn truncate_path(path: &str, max_width: usize) -> String {
@@ -104,7 +227,7 @@ fn truncate_path(path: &str, max_width: usize) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{format_message, truncate_path};
+    use super::{format_message, format_sync_message, truncate_path};
 
     #[test]
     fn truncates_long_paths_from_the_left() {
@@ -130,5 +253,14 @@ mod tests {
 
         assert_eq!(short.chars().count(), 18);
         assert_eq!(long.chars().count(), 18);
+    }
+
+    #[test]
+    fn includes_stage_suffix_in_sync_messages() {
+        let message = format_sync_message("create", "nested/file.txt", Some("writing"), 32);
+
+        assert!(message.starts_with("[create   ] "));
+        assert!(message.ends_with("(writing)"));
+        assert_eq!(message.chars().count(), 32);
     }
 }

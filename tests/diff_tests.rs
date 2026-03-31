@@ -88,7 +88,8 @@ async fn plans_overwrite_when_same_size_file_content_differs() {
     .await
     .unwrap();
 
-    assert_eq!(plan, vec![SyncOperation::OverwriteFile { path }]);
+    assert_eq!(plan.identical_files, 0);
+    assert_eq!(plan.operations, vec![SyncOperation::OverwriteFile { path }]);
 }
 
 #[tokio::test]
@@ -107,8 +108,9 @@ async fn plans_single_directory_delete_for_destination_only_tree() {
     .await
     .unwrap();
 
+    assert_eq!(plan.identical_files, 0);
     assert_eq!(
-        plan,
+        plan.operations,
         vec![SyncOperation::DeleteDir {
             path: PathBuf::from("stale")
         }]
@@ -137,8 +139,9 @@ async fn replaces_destination_directory_with_source_file() {
     .await
     .unwrap();
 
+    assert_eq!(plan.identical_files, 0);
     assert_eq!(
-        plan,
+        plan.operations,
         vec![
             SyncOperation::DeleteDir {
                 path: PathBuf::from("config.json"),
@@ -148,6 +151,32 @@ async fn replaces_destination_directory_with_source_file() {
             },
         ]
     );
+}
+
+#[tokio::test]
+async fn counts_identical_files_and_skips_copy_operations() {
+    let path = PathBuf::from("nested/file.txt");
+    let source_manifest = manifest_with_entries(vec![file_entry(&path, 3)]);
+    let destination_manifest = manifest_with_entries(vec![file_entry(&path, 3)]);
+    let source_backend =
+        MockBackend::new("source", HashMap::from([(path.clone(), b"abc".to_vec())]));
+    let destination_backend = MockBackend::new(
+        "destination",
+        HashMap::from([(path.clone(), b"abc".to_vec())]),
+    );
+
+    let plan = build_sync_plan(
+        Arc::new(source_backend),
+        Arc::new(destination_backend),
+        &source_manifest,
+        &destination_manifest,
+        None,
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(plan.identical_files, 1);
+    assert!(plan.operations.is_empty());
 }
 
 fn manifest_with_entries(entries: Vec<FileEntry>) -> Manifest {
