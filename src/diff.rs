@@ -5,7 +5,8 @@ use std::{
 };
 
 use anyhow::{Context, Result};
-use sha2::{Digest, Sha256};
+use clap::ValueEnum;
+use imohash::Hasher as ImoHasher;
 use tokio::{sync::Semaphore, task::JoinSet};
 
 use crate::{
@@ -13,6 +14,31 @@ use crate::{
     parallelism::worker_count,
     progress::PhaseProgress,
 };
+
+pub const DEFAULT_LARGE_FILE_THRESHOLD: u64 = 128 * 1024 * 1024;
+
+#[derive(Copy, Clone, Debug, Default, Eq, PartialEq, ValueEnum)]
+pub enum CompareMode {
+    Exact,
+    #[default]
+    Hybrid,
+    Sampled,
+}
+
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub struct CompareOptions {
+    pub mode: CompareMode,
+    pub large_file_threshold: u64,
+}
+
+impl Default for CompareOptions {
+    fn default() -> Self {
+        Self {
+            mode: CompareMode::Hybrid,
+            large_file_threshold: DEFAULT_LARGE_FILE_THRESHOLD,
+        }
+    }
+}
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum SyncOperation {
@@ -92,6 +118,7 @@ pub async fn build_sync_plan(
     destination_backend: Arc<dyn SyncBackend>,
     source_manifest: &Manifest,
     destination_manifest: &Manifest,
+    compare_options: CompareOptions,
     progress: Option<Arc<PhaseProgress>>,
 ) -> Result<SyncPlan> {
     let all_paths: Vec<PathBuf> = source_manifest
@@ -187,6 +214,7 @@ pub async fn build_sync_plan(
                             destination_backend.as_ref(),
                             &source,
                             &destination,
+                            compare_options,
                         )
                         .await;
 
@@ -250,17 +278,21 @@ pub fn summarize_plan(plan: &SyncPlan) -> PlanSummary {
     summary
 }
 
-pub fn render_plan(plan: &SyncPlan) -> String {
+pub fn render_comparison_overview(plan: &SyncPlan) -> String {
     let summary = summarize_plan(plan);
-    let mut lines = vec![format!(
-        "Planned changes: {} directories to create, {} files to create, {} files to overwrite, {} files to delete, {} directories to delete, {} identical files to skip",
-        summary.create_dirs,
+
+    format!(
+        "Comparison overview:\n\t- {} files to create\n\t- {} files to overwrite\n\t- {} files to delete\n\t- {} files are already the same",
         summary.create_files,
         summary.overwrite_files,
         summary.delete_files,
-        summary.delete_dirs,
         summary.identical_files
-    )];
+    )
+}
+
+pub fn render_plan(plan: &SyncPlan) -> String {
+    let mut lines = Vec::with_capacity(plan.operations.len() + 3);
+    lines.push("Planned operations:".to_string());
 
     for operation in &plan.operations {
         lines.push(format!(
@@ -270,6 +302,9 @@ pub fn render_plan(plan: &SyncPlan) -> String {
         ));
     }
 
+    lines.push(String::new());
+    lines.push(render_comparison_overview(plan));
+
     lines.join("\n")
 }
 
@@ -278,6 +313,7 @@ async fn file_contents_differ(
     destination_backend: &dyn SyncBackend,
     source: &FileEntry,
     destination: &FileEntry,
+    compare_options: CompareOptions,
 ) -> Result<bool> {
     if source.size != destination.size {
         return Ok(true);
@@ -296,11 +332,35 @@ async fn file_contents_differ(
         .read_file(&destination.relative_path)
         .await?;
 
-    Ok(Sha256::digest(source_contents) != Sha256::digest(destination_contents))
+    if should_use_sampled_compare(compare_options, source.size) {
+        return sampled_contents_differ(&source_contents, &destination_contents);
+    }
+
+    Ok(source_contents != destination_contents)
 }
 
 fn has_deleted_ancestor(path: &Path, deleted_directories: &[PathBuf]) -> bool {
     deleted_directories
         .iter()
         .any(|ancestor| path != ancestor && path.starts_with(ancestor))
+}
+
+fn should_use_sampled_compare(compare_options: CompareOptions, size: u64) -> bool {
+    match compare_options.mode {
+        CompareMode::Exact => false,
+        CompareMode::Sampled => true,
+        CompareMode::Hybrid => size >= compare_options.large_file_threshold,
+    }
+}
+
+fn sampled_contents_differ(source_contents: &[u8], destination_contents: &[u8]) -> Result<bool> {
+    let hasher = ImoHasher::new();
+    let source_fingerprint = hasher
+        .sum(source_contents)
+        .context("Failed to fingerprint source file contents")?;
+    let destination_fingerprint = hasher
+        .sum(destination_contents)
+        .context("Failed to fingerprint destination file contents")?;
+
+    Ok(source_fingerprint != destination_fingerprint)
 }

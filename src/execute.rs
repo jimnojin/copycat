@@ -18,6 +18,7 @@ pub fn confirm_plan(skip_confirmation: bool) -> Result<bool> {
     if skip_confirmation {
         return Ok(true);
     }
+    println!();
 
     Confirm::new()
         .with_prompt("Apply these changes?")

@@ -6,7 +6,7 @@ use copycat::{
     auth,
     backend::{SyncBackend, local::LocalBackend, ssh::SshBackend},
     cli::CliArgs,
-    diff::{build_sync_plan, render_plan},
+    diff::{build_sync_plan, render_comparison_overview, render_plan},
     execute::{confirm_plan, execute_plan},
     path_spec::PathSpec,
     progress::PhaseProgress,
@@ -46,6 +46,7 @@ async fn run() -> Result<()> {
         destination_backend.clone(),
         &source_manifest,
         &destination_manifest,
+        cli.compare_options(),
         Some(diff_progress.clone()),
     )
     .await
@@ -61,10 +62,8 @@ async fn run() -> Result<()> {
     };
 
     if plan.is_empty() {
-        println!(
-            "No changes needed. {} files are already identical and will be skipped.",
-            plan.identical_files
-        );
+        println!("{}", render_comparison_overview(&plan));
+        println!("No changes needed.");
         return Ok(());
     }
 
